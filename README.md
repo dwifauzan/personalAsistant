@@ -1,55 +1,49 @@
-# personalAsistant — E.V Voice Assistant
+# E.V — personal assistant on Telegram
 
-CLI voice assistant named **E.V**, built on `ollama` (`llama3.1:latest`) + `Kokoro ONNX` TTS develop for lightweight and fast answers not design for complex necessary or heavy context.
+Chat with a local Ollama model on Telegram. It reads and edits your Google Calendar through an MCP server, and the bot sends you a Telegram message before each event.
 
-goals created this project about research
+```
+Telegram ─► bot.py ─► agent.py ─► Ollama (local model with tool support)
+              │           └─► MCP (stdio) ─► mcp_servers/calendar_server.py ─► Google Calendar
+              └─ reminder job, every 60s (no AI) ─┘
+```
 
-## Flow
-
-1. **Start `main.py`:** spawn `reminder_loop()` daemon thread (`check_reminders()` every 30s), then launch the curses dashboard.
-2. **TUI input `app/ui/tui.py`:** a Copilot-inspired terminal workspace with an open chat transcript and a lightweight information rail rather than a boxed workspace panel. The rail groups local time, reminders, connection/model details, AI usage, and latest activity. The colored input bar, live status line, spinner, and in-chat process lines remain separate from the conversation. Type a message and press Enter; use Ctrl-L to clear chat and Ctrl-C or Ctrl-Q to exit. Each request shows `Working...`, then streams Ollama fallback, model rounds, searches, and tool execution directly inside the chat as process lines, followed by `Completed` or an error. AI and reminder speech are queued through the dashboard loop to avoid concurrent CoreAudio playback.
-3. **Profile branch `main.py`, `app/profile.py`:**
-   `wants_profile_update()` regex match (ID/EN) -> `ollama.generate()` rewrites `profile.md` (with `.bak`, sanitize, length checks) -> short reply + `speak()`.
-4. **Normal branch `main.py:47-61`:**
-   Build `messages = [system_prompt(build_system_prompt() with profile.md) + history]` -> `llm.chat(messages)`.
-5. **`app/llm.py` tool loop (max `MAX_TOOL_ROUNDS=3`):**
-   `ollama.chat(..., tools=TOOL_DEFINITIONS)` -> if no `tool_calls`, fallback `_parse_text_tool_calls()` regex for models emitting JSON in text -> if none, return. Else `_run_tool_calls()` -> `asyncio.run(execute_tools_parallel())` -> append `assistant` + `role=tool` results, repeat. After max, force final `ollama.chat()` without tools.
-6. **Speak `app/tts.py`:** lazy singleton `Kokoro()` (`_FloatSpeedSession` for float32 speed fix), `engine.create(text, voice=af_bella, lang=en-us)` -> sanitized audio -> serialized `sounddevice` playback.
-7. **Reminders:** `tools/reminder.py` writes `reminder/reminders.json` (`HH:MM` normalized). `reminder/alertMe.py:36-52` matches `datetime.now("%H:%M")`, `speak(message)`, deletes fired entry.
-
-`app/metrics.py` tracks model calls, tool calls, input/output characters, backend, and session duration for the dashboard's AI usage panel.
+- **The AI** turns loose sentences ("besok jam 3 ingetin aku meeting sama Andi", "move the dentist to Friday", "when am I busy this week?") into calendar tool calls.
+- **Reminders** are plain calendar events. Every 60 seconds the bot checks for events starting in the next `REMIND_MINUTES_BEFORE` minutes and messages you. This part uses no model, so a slow or wrong model can't break reminders.
+- If a tool fails, the bot adds the real error under the reply, because small models sometimes claim they succeeded.
+- `profile.md` (git-ignored) is added to the system prompt when it exists.
 
 ## Setup
 
 ```bash
-python3.10 -m venv venv
-source venv/bin/activate
-python -m pip install -r requirements.txt
-ollama pull llama3.1:latest
-python main.py
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
 ```
 
-Python 3.10 or newer is required. The current `kokoro-onnx` release requires
-`onnxruntime>=1.20.1`, which does not provide a compatible package for Python
-3.9 on macOS ARM.
+1. **Telegram:** create a bot with @BotFather and put the token in `TELEGRAM_TOKEN`. Send your bot a message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `message.chat.id` into `TELEGRAM_CHAT_ID`. The bot ignores every other chat.
+2. **Google Calendar:** in Google Cloud Console, enable the Google Calendar API and create an OAuth client of type *Desktop app*. Download it as `credentials.json` into this folder, add yourself as a test user on the OAuth consent screen, then run:
+   ```bash
+   python mcp_servers/calendar_server.py --login
+   ```
+   This writes `token.json`.
+3. **Check:** run `python agent.py "what's on tomorrow?"` and `python -m unittest discover tests`.
+4. **Run:** `python bot.py`. To start it at boot, see `deploy/ev-bot.service`.
 
-Requires Kokoro model files in project root (`kokoro-v1.0.onnx`, `voices-v1.0.bin`).
+## Telegram commands
 
-## Configuration (`app/config.py`)
+| Command | |
+|---|---|
+| `/today` | Today's events, read directly with no AI |
+| `/model [name]` | List local models with tool support, or switch to one |
+| `/reset` | Clear the conversation history |
 
-- `MODEL_NAME = "llama3.1:latest"`
-- `NUM_PREDICT = 120` — short, TTS-friendly replies
-- `KOKORO_VOICE = "af_bella"`, `KOKORO_LANGUAGE = "en-us"`, `KOKORO_SPEED = 1.0`, `KOKORO_SAMPLE_RATE = 24000`
-- `MAX_CONCURRENT_FETCHES = 3`, `FETCH_TIMEOUT = 15`, `MAX_RETRIES = 2`, `MAX_TOOL_ROUNDS = 3`
-- `OPEN_BROWSER = True`
+Any other text goes to the AI.
 
-## Tools
+## Calendar MCP tools
 
-| Tool | Handler | Purpose |
-|------|---------|---------|
-| `web_search` | `searching.py` | Bing scrape |
-| `news_search` | `searching.py` | Google News RSS |
-| `finance_lookup` | `searchingFinance.py` | IHSG/Nasdaq/DJI/S&P500 + symbols |
-| `browse_url` | `searching.py` | Fetch page + extract text (SSRF-guarded) |
-| `set_reminder` / `get_reminders` / `delete_reminder` | `reminder.py` | JSON-backed reminders |
+`list_events(start, end)`, `create_event(title, start, end?, description?)`, `update_event(event, date?, new_title?, start?, end?, description?)` and `delete_event(event, date?)`. `update_event` and `delete_event` find the event by words from its title, so the model never handles IDs. If several events match, the error lists them and the model asks you which one. Times are ISO 8601; times without a zone use `TZ_NAME`, and `update_event` also accepts a bare `HH:MM`. To inspect the server: `mcp dev mcp_servers/calendar_server.py`.
 
+## Models
+
+Only models whose `ollama show` lists `tools` are offered, and the default is `gemma4:12b`. In a 5-turn local test (create, create on "Friday", move, "what's on this week", cancel), gemma4:12b got every turn right. `llama3.1` sometimes dropped arguments, and `qwen3.5:9b` once broke Ollama's tool-call parser (HTTP 500). If a tool fails, the bot shows the real error under the reply anyway.
